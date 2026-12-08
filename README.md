@@ -14,7 +14,7 @@ nano .env                     # 填 PUSHOVER_USER 和 PUSHOVER_TOKEN
 sudo systemctl restart ps5-alert             # 开始常驻运行
 ```
 
-仓库是私有的，clone 时用你的 GitHub 账号登录（用户名 + Personal Access Token，或配好 SSH key 后用 `git@github.com:Jsz0802/ps5-restock-alert.git`）。
+如果仓库设成私有，clone 时要用你的 GitHub 账号登录（用户名 + Personal Access Token，或配好 SSH key 后用 `git@github.com:Jsz0802/ps5-restock-alert.git`）。你的 Pushover key 只写在 .env 里，.env 不会进仓库。
 
 ## Pushover 两个 key 在哪
 - **PUSHOVER_USER：** pushover.net 登录后首页的 User Key。
