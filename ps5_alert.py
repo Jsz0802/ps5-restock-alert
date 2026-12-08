@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""
+PS5 Pro restock ALERT for Amazon (alert only: never logs in, never adds to cart, never buys).
+
+Checks one or more Amazon product pages, logged out, every ~8-15 s (random).
+Alerts your phone (Pushover emergency and/or ntfy max priority) when the offer is
+in stock, sold by Amazon.com, and at or under MAX_PRICE.
+
+Standard library only (Python 3.8+). Settings come from a .env file next to this
+script (see .env.example) or from environment variables:
+
+  ASINS                 comma-separated ASINs to watch        (default B0FTMY4YZ2)
+  MAX_PRICE             alert only at or under this price      (default 920)
+  REQUIRE_AMAZON_SELLER 1 = only "sold by Amazon.com"          (default 1)
+  MIN_INTERVAL / MAX_INTERVAL  seconds between checks          (default 8 / 15)
+  BACKOFF_MIN / BACKOFF_MAX    seconds after CAPTCHA or error  (default 45 / 90)
+  COOLDOWN              seconds before re-alerting the same
+                        restock while it stays in stock        (default 900)
+  BLOCKED_WARN_MINUTES  warn you once if blocked this long     (default 20)
+
+  PUSHOVER_TOKEN, PUSHOVER_USER          enable Pushover
+  PUSHOVER_SOUND        optional sound name (e.g. siren, persistent)
+  NTFY_TOPIC            enable ntfy (pick a long random topic name)
+  NTFY_SERVER           default https://ntfy.sh
+  NTFY_TOKEN            optional access token
+
+  WATCH_RESTOCKBUDDY    1 = also check Restock Buddy's PS5 Pro page every
+                        RB_INTERVAL seconds (default 60) as a second signal
+
+Usage:
+  python3 ps5_alert.py                 run forever
+  python3 ps5_alert.py --once          one check, print what it saw, exit
+  python3 ps5_alert.py --test-alert    send a test alert to your phone
+  python3 ps5_alert.py --parse FILE    parse a saved HTML page (debugging)
+"""
+
+import gzip
+import html as htmlmod
+import http.cookiejar
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from datetime import datetime
+
+AMAZON_MERCHANT_ID = "ATVPDKIKX0DER"  # Amazon.com's own seller id
+RB_URL = "https://restockbuddy.app/p/playstation-5-pro-console"
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+]
+
+
+def load_dotenv():
+    """Read KEY=VALUE lines from .env next to this script (does not override real env vars)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            os.environ.setdefault(k.strip(), v)
+
+
+load_dotenv()
+
+
+def env(name, default):
+    v = os.environ.get(name)
+    return default if v is None or v.strip() == "" else v.strip()
+
+
+CFG = {
+    "asins": [a.strip() for a in env("ASINS", "B0FTMY4YZ2").split(",") if a.strip()],
+    "max_price": float(env("MAX_PRICE", "920")),
+    "require_amazon": env("REQUIRE_AMAZON_SELLER", "1") == "1",
+    "min_iv": float(env("MIN_INTERVAL", "8")),
+    "max_iv": float(env("MAX_INTERVAL", "15")),
+    "bo_min": float(env("BACKOFF_MIN", "45")),
+    "bo_max": float(env("BACKOFF_MAX", "90")),
+    "cooldown": float(env("COOLDOWN", "900")),
+    "blocked_warn": float(env("BLOCKED_WARN_MINUTES", "20")) * 60,
+    "po_token": env("PUSHOVER_TOKEN", ""),
+    "po_user": env("PUSHOVER_USER", ""),
+    "po_sound": env("PUSHOVER_SOUND", ""),
+    "ntfy_topic": env("NTFY_TOPIC", ""),
+    "ntfy_server": env("NTFY_SERVER", "https://ntfy.sh").rstrip("/"),
+    "ntfy_token": env("NTFY_TOKEN", ""),
+    "watch_rb": env("WATCH_RESTOCKBUDDY", "0") == "1",
+    "rb_interval": float(env("RB_INTERVAL", "60")),
+}
+
+
+def log(msg):
+    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- fetching
+
+_jar = http.cookiejar.CookieJar()
+_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_jar))
+_ua = random.choice(USER_AGENTS)
+
+
+def fetch(url, timeout=20):
+    """Return (status_code, text). Raises on network errors."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": _ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Cache-Control": "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+    })
+    try:
+        resp = _opener.open(req, timeout=timeout)
+        code = resp.status
+        raw = resp.read()
+        enc = resp.headers.get("Content-Encoding", "")
+    except urllib.error.HTTPError as e:
+        code = e.code
+        raw = e.read() or b""
+        enc = e.headers.get("Content-Encoding", "") if e.headers else ""
+    if "gzip" in enc:
+        raw = gzip.decompress(raw)
+    elif "deflate" in enc:
+        raw = zlib.decompress(raw)
+    return code, raw.decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------- parsing
+
+def strip_tags(s):
+    s = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", s)
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", htmlmod.unescape(s)).strip()
+
+
+def block_by_id(page, el_id, length=6000):
+    """Text of the region starting at the element with this id (rough but robust)."""
+    m = re.search(r'id\s*=\s*["\']%s["\']' % re.escape(el_id), page)
+    if not m:
+        return None
+    start = page.rfind("<", 0, m.start())
+    start = m.start() if start < 0 else start
+    return page[start:start + length]
+
+
+def parse_price(s):
+    m = re.search(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)", s)
+    return float(m.group(1).replace(",", "")) if m else None
+
+
+def parse_amazon(page, http_code=200):
+    """Return a dict describing what the product page shows."""
+    r = {"status": "ok", "in_stock": None, "sold_by_amazon": None, "price": None,
+         "availability": "", "seller": "", "title": ""}
+    low = page.lower()
+
+    if ("validatecaptcha" in low or "enter the characters you see below" in low
+            or "not a robot" in low or "api-services-support@amazon.com" in low
+            or "automated access to amazon data" in low):
+        r["status"] = "captcha"
+        return r
+    if http_code == 404 or "looking for something?" in low and "dogsofamazon" in low:
+        r["status"] = "not_found"
+        return r
+    if http_code >= 500 or http_code == 429:
+        r["status"] = f"http_{http_code}"
+        return r
+    if 'id="producttitle"' not in low and "id='producttitle'" not in low:
+        r["status"] = "unknown_page"
+        return r
+
+    t = block_by_id(page, "productTitle", 800)
+    if t:
+        mt = re.search(r">(.*?)</", t, re.S)
+        r["title"] = strip_tags(mt.group(1))[:120] if mt else ""
+
+    # ---- availability
+    av_block = block_by_id(page, "availability", 1500)
+    av = ""
+    if av_block:
+        end = av_block.find("</div>")
+        av = strip_tags(av_block[: end if end > 0 else 600])
+    r["availability"] = av[:120]
+    avl = av.lower()
+    has_cart = bool(re.search(r'id=["\']add-to-cart-button["\']|name=["\']submit\.add-to-cart["\']', page))
+    has_buynow = bool(re.search(r'id=["\']buy-now-button["\']', page))
+    out_words = ("currently unavailable" in avl or "out of stock" in avl
+                 or "temporarily out of stock" in avl)
+    in_words = ("in stock" in avl or re.search(r"only \d+ left", avl) is not None)
+    # "See All Buying Options" without a cart button = no main offer
+    if out_words and not has_cart:
+        r["in_stock"] = False
+    elif has_cart or has_buynow or (in_words and not out_words):
+        r["in_stock"] = True
+    else:
+        r["in_stock"] = False
+
+    # ---- seller
+    signals_amz, signals_other = 0, 0
+    if re.search(r'name=["\']merchantID["\'][^>]*value=["\']%s["\']|value=["\']%s["\'][^>]*name=["\']merchantID["\']'
+                 % (AMAZON_MERCHANT_ID, AMAZON_MERCHANT_ID), page):
+        signals_amz += 1
+    elif re.search(r'name=["\']merchantID["\'][^>]*value=["\'][A-Z0-9]{8,}["\']', page):
+        signals_other += 1
+    seller_txt = ""
+    for el in ("merchantInfoFeature_feature_div", "merchant-info", "sellerProfileTriggerId",
+               "tabular-buybox", "offerDisplayFeatures_desktop"):
+        b = block_by_id(page, el, 2500)
+        if b:
+            seller_txt += " " + strip_tags(b)[:400]
+    sl = seller_txt.lower()
+    m = re.search(r"sold by\s*:?\s*(.{1,40})", seller_txt, re.I)
+    if m:
+        after = m.group(1).strip()
+        if after.lower().startswith("amazon.com"):
+            r["seller"] = "Amazon.com"
+            signals_amz += 1
+        else:
+            r["seller"] = " ".join(after.split()[:4])
+            signals_other += 1
+    if signals_amz and not signals_other:
+        r["sold_by_amazon"] = True
+    elif signals_other and not signals_amz:
+        r["sold_by_amazon"] = False
+    # else: unknown (None)
+
+    # ---- price (buy box first)
+    for el in ("corePrice_feature_div", "corePriceDisplay_desktop_feature_div",
+               "apex_desktop", "price_inside_buybox", "newBuyBoxPrice", "priceblock_ourprice"):
+        b = block_by_id(page, el, 3000)
+        if b:
+            mo = re.search(r'class=["\']a-offscreen["\'][^>]*>\s*([^<]+)<', b)
+            p = parse_price(mo.group(1)) if mo else parse_price(strip_tags(b)[:300])
+            if p:
+                r["price"] = p
+                break
+    if r["price"] is None:
+        mj = re.search(r'"priceAmount"\s*:\s*([0-9]+(?:\.[0-9]+)?)', page)
+        if mj:
+            r["price"] = float(mj.group(1))
+    return r
+
+
+def decide(r):
+    """Return (alert_level, reason). alert_level: 0 none, 1 'maybe', 2 'sure'."""
+    if r["status"] != "ok" or not r["in_stock"]:
+        return 0, ""
+    price_ok = r["price"] is None or r["price"] <= CFG["max_price"]
+    if r["price"] is not None and not price_ok:
+        return 0, f"in stock but ${r['price']:.2f} > ${CFG['max_price']:.2f}"
+    if CFG["require_amazon"]:
+        if r["sold_by_amazon"] is False:
+            return 0, f"in stock but sold by {r['seller'] or 'a third party'}"
+        if r["sold_by_amazon"] is None:
+            return 1, "in stock, seller unclear"
+    if r["price"] is None:
+        return 1, "in stock, price unclear"
+    return 2, "in stock, Amazon.com, price ok"
+
+
+def parse_restockbuddy(page):
+    """Return list of stores Restock Buddy currently shows as in stock (heuristic)."""
+    text = strip_tags(page)
+    if "sold out everywhere" in text.lower():
+        return []
+    stores = ["PlayStation Direct", "Best Buy", "Target", "GameStop", "Amazon", "Walmart"]
+    found = []
+    for s in stores:
+        for m in re.finditer(re.escape(s), text):
+            window = text[m.end(): m.end() + 80].lower()
+            if "in stock" in window and "sold out" not in window.split("in stock")[0]:
+                found.append(s)
+                break
+    return found or ["(unknown store)"]
+
+
+# ---------------------------------------------------------------- alerts
+
+def send_alert(title, message, url=None, urgent=True):
+    sent = False
+    if CFG["po_token"] and CFG["po_user"]:
+        data = {"token": CFG["po_token"], "user": CFG["po_user"],
+                "title": title, "message": message}
+        if urgent:
+            data.update({"priority": "2", "retry": "30", "expire": "900"})
+        else:
+            data["priority"] = "1"
+        if CFG["po_sound"]:
+            data["sound"] = CFG["po_sound"]
+        if url:
+            data.update({"url": url, "url_title": "Open on Amazon"})
+        try:
+            req = urllib.request.Request("https://api.pushover.net/1/messages.json",
+                                         data=urllib.parse.urlencode(data).encode())
+            urllib.request.urlopen(req, timeout=15).read()
+            sent = True
+            log("alert sent via Pushover")
+        except Exception as e:
+            log(f"Pushover failed: {e}")
+    if CFG["ntfy_topic"]:
+        body = {"topic": CFG["ntfy_topic"], "title": title, "message": message,
+                "priority": 5 if urgent else 4, "tags": ["rotating_light"]}
+        if url:
+            body["click"] = url
+            body["actions"] = [{"action": "view", "label": "Open", "url": url}]
+        headers = {"Content-Type": "application/json"}
+        if CFG["ntfy_token"]:
+            headers["Authorization"] = f"Bearer {CFG['ntfy_token']}"
+        try:
+            req = urllib.request.Request(CFG["ntfy_server"], data=json.dumps(body).encode(),
+                                         headers=headers)
+            urllib.request.urlopen(req, timeout=15).read()
+            sent = True
+            log("alert sent via ntfy")
+        except Exception as e:
+            log(f"ntfy failed: {e}")
+    if not sent:
+        log(f"NO ALERT CHANNEL WORKED. {title}: {message}")
+    return sent
+
+
+# ---------------------------------------------------------------- main loop
+
+def product_url(asin):
+    return f"https://www.amazon.com/dp/{asin}"
+
+
+def check_once(asin):
+    code, page = fetch(product_url(asin))
+    return parse_amazon(page, code)
+
+
+def describe(asin, r):
+    p = f"${r['price']:.2f}" if r["price"] else "price ?"
+    s = {True: "Amazon.com", False: r["seller"] or "3rd party", None: "seller ?"}[r["sold_by_amazon"]]
+    return f"{asin} [{r['status']}] stock={r['in_stock']} {p} {s} | {r['availability']}"
+
+
+def run():
+    if not (CFG["po_token"] and CFG["po_user"]) and not CFG["ntfy_topic"]:
+        log("WARNING: no Pushover or ntfy settings, alerts will only go to the log")
+    log(f"watching {', '.join(CFG['asins'])}, max ${CFG['max_price']}, "
+        f"every {CFG['min_iv']:.0f}-{CFG['max_iv']:.0f}s")
+    state = {a: {"in": False, "last_alert": 0.0} for a in CFG["asins"]}
+    blocked_since = None
+    blocked_warned = False
+    rb_next, rb_alerted = 0.0, False
+
+    while True:
+        blocked = False
+        for asin in CFG["asins"]:
+            try:
+                r = check_once(asin)
+            except Exception as e:
+                log(f"{asin} fetch error: {e}")
+                blocked = True
+                continue
+            if r["status"] in ("captcha", "unknown_page") or r["status"].startswith("http_"):
+                log(f"{asin} {r['status']}, backing off")
+                blocked = True
+                continue
+            level, reason = decide(r)
+            log(describe(asin, r) + (f" -> {reason}" if reason else ""))
+            st = state[asin]
+            now = time.time()
+            if level:
+                fresh = not st["in"]
+                if fresh or now - st["last_alert"] > CFG["cooldown"]:
+                    p = f"${r['price']:.2f}" if r["price"] else "价格没读到"
+                    if level == 2:
+                        title = "PS5 Pro 有货了！Amazon 自营"
+                        msg = f"{p}，{r['availability'] or 'In Stock'}。马上去下单。"
+                    else:
+                        title = "PS5 Pro 可能有货（自己确认卖家/价格）"
+                        msg = f"{p}，{reason}。"
+                    send_alert(title, msg, url=product_url(asin), urgent=(level == 2))
+                    st["last_alert"] = now
+                st["in"] = True
+            else:
+                if st["in"]:
+                    log(f"{asin} gone again")
+                st["in"] = False
+
+        if CFG["watch_rb"] and time.time() >= rb_next:
+            rb_next = time.time() + CFG["rb_interval"]
+            try:
+                code, page = fetch(RB_URL)
+                stores = parse_restockbuddy(page) if code == 200 else None
+                if stores is None:
+                    log(f"Restock Buddy http {code}")
+                elif stores and not rb_alerted:
+                    send_alert("Restock Buddy：PS5 Pro 有店补货",
+                               "显示有货：" + "、".join(stores), url=RB_URL, urgent=False)
+                    rb_alerted = True
+                elif not stores:
+                    rb_alerted = False
+            except Exception as e:
+                log(f"Restock Buddy error: {e}")
+
+        if blocked:
+            blocked_since = blocked_since or time.time()
+            if not blocked_warned and time.time() - blocked_since > CFG["blocked_warn"]:
+                send_alert("补货脚本被 Amazon 拦了",
+                           f"已经连续 {int((time.time()-blocked_since)/60)} 分钟查不到页面，"
+                           "暂时收不到提醒。可以换到家里电脑跑。", urgent=False)
+                blocked_warned = True
+            time.sleep(random.uniform(CFG["bo_min"], CFG["bo_max"]))
+        else:
+            if blocked_warned:
+                log("unblocked again")
+            blocked_since, blocked_warned = None, False
+            time.sleep(random.uniform(CFG["min_iv"], CFG["max_iv"]))
+
+
+def main():
+    args = sys.argv[1:]
+    if "--test-alert" in args:
+        ok = send_alert("测试：PS5 Pro 补货提醒", "这是一条测试提醒。手机响了就说明设置好了。",
+                        url=product_url(CFG["asins"][0]), urgent=True)
+        sys.exit(0 if ok else 1)
+    if "--parse" in args:
+        path = args[args.index("--parse") + 1]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            r = parse_amazon(f.read())
+        print(json.dumps(r, ensure_ascii=False, indent=2), "->", decide(r))
+        return
+    if "--once" in args:
+        for asin in CFG["asins"]:
+            r = check_once(asin)
+            print(describe(asin, r), "->", decide(r))
+        return
+    try:
+        run()
+    except KeyboardInterrupt:
+        log("stopped")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,2 @@
+# 不需要第三方包：脚本只用 Python 自带库。
+# 保留这个文件是为了 setup.sh 里统一走 pip install -r requirements.txt。

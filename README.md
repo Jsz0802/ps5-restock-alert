@@ -1,0 +1,40 @@
+# PS5 Pro 补货提醒（只提醒，不登录、不下单）
+
+每 8 到 15 秒（随机）不登录地打开一次 Amazon 商品页。**有货 + Amazon.com 自营 + 价格不超过上限** 时，用 Pushover 紧急提醒推到手机：一直响，每 30 秒重复一次，你点确认才停（最多 15 分钟）。
+
+## 安装（Ubuntu / Debian VPS）
+
+```bash
+git clone https://github.com/Jsz0802/ps5-restock-alert.git
+cd ps5-restock-alert
+sudo bash setup.sh            # 装 Python、依赖、.env、systemd 服务（root 登录就直接 bash setup.sh）
+nano .env                     # 填 PUSHOVER_USER 和 PUSHOVER_TOKEN
+.venv/bin/python ps5_alert.py --test-alert   # 手机应该响
+.venv/bin/python ps5_alert.py --once         # 查一次页面，看库存/价格/卖家对不对
+sudo systemctl restart ps5-alert             # 开始常驻运行
+```
+
+仓库是私有的，clone 时用你的 GitHub 账号登录（用户名 + Personal Access Token，或配好 SSH key 后用 `git@github.com:Jsz0802/ps5-restock-alert.git`）。
+
+## Pushover 两个 key 在哪
+- **PUSHOVER_USER：** pushover.net 登录后首页的 User Key。
+- **PUSHOVER_TOKEN：** 在 pushover.net 点 "Create an Application/API Token"，名字随便写，拿到的 API Token。
+- iPhone：Pushover App 设置里打开 **Critical Alerts**，静音时紧急提醒也会响。
+
+## 日常
+
+```bash
+journalctl -u ps5-alert -f          # 实时日志
+sudo systemctl status ps5-alert     # 是否在跑
+sudo systemctl stop ps5-alert       # 停
+sudo systemctl restart ps5-alert    # 改完 .env 后生效
+sudo systemctl disable --now ps5-alert   # 停掉并不再开机自启
+```
+
+更新代码：`git pull && sudo systemctl restart ps5-alert`
+
+## 要知道的
+- **VPS 更容易被 Amazon 拦：** 机房 IP 比家里网络更常碰到验证码。遇到时自动退到 45 到 90 秒再试；连续 20 分钟看不到页面会发一条普通提醒。这时可以把仓库 clone 到家里的 Mac 上，直接跑 `python3 ps5_alert.py`。
+- **商品编号要核对：** 默认 B0FTMY4YZ2 没在这边打开核实过。Amazon 上 PS5 Pro 有两个版本，可以都写进 ASINS（逗号隔开）。
+- **页面解析没在真实页面上测过：** 按 Amazon 常见的几种页面写的（有货文字、加入购物车按钮、Sold by Amazon.com、Amazon 自营卖家 ID）。拿不准时发“可能有货”的普通提醒，宁可多响也不漏。第一次务必跑 `--once` 看一眼。调试可以把页面存成 HTML，跑 `--parse 文件名`。
+- **条款：** Amazon 条款严格说不允许抓页面，但只看一个页面、不登录、不下单，风险很低，最多 IP 被暂时挡，不影响账号。
