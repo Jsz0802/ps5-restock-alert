@@ -32,6 +32,7 @@ Usage:
   python3 ps5_alert.py --once          one check, print what it saw, exit
   python3 ps5_alert.py --test-alert    send a test alert to your phone
   python3 ps5_alert.py --parse FILE    parse a saved HTML page (debugging)
+  python3 ps5_alert.py --dump          save the fetched page and print what it found
 """
 
 import gzip
@@ -192,11 +193,15 @@ def parse_amazon(page, http_code=200):
         r["title"] = strip_tags(mt.group(1))[:120] if mt else ""
 
     # ---- availability
-    av_block = block_by_id(page, "availability", 1500)
     av = ""
-    if av_block:
-        end = av_block.find("</div>")
-        av = strip_tags(av_block[: end if end > 0 else 600])
+    for el in ("availability", "outOfStock", "outOfStockBuyBox_feature_div",
+               "availabilityInsideBuyBox_feature_div", "exportsBuybox_feature_div"):
+        av_block = block_by_id(page, el, 1500)
+        if av_block:
+            end = av_block.find("</div>")
+            av = strip_tags(av_block[: end if end > 0 else 600])
+            if av:
+                break
     r["availability"] = av[:120]
     avl = av.lower()
     has_cart = bool(re.search(r'id=["\']add-to-cart-button["\']|name=["\']submit\.add-to-cart["\']', page))
@@ -440,6 +445,33 @@ def main():
         with open(path, encoding="utf-8", errors="replace") as f:
             r = parse_amazon(f.read())
         print(json.dumps(r, ensure_ascii=False, indent=2), "->", decide(r))
+        return
+    if "--dump" in args:
+        for asin in CFG["asins"]:
+            code, page = fetch(product_url(asin))
+            path = f"dump_{asin}.html"
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(page)
+            r = parse_amazon(page, code)
+            ids = ["productTitle", "availability", "outOfStock", "add-to-cart-button",
+                   "buy-now-button", "merchantID", "corePrice_feature_div",
+                   "corePriceDisplay_desktop_feature_div", "tabular-buybox",
+                   "merchantInfoFeature_feature_div", "buybox-see-all-buying-choices"]
+            print(f"== {asin}  http={code}  bytes={len(page)}  saved={path}")
+            print("title:", r["title"] or "?")
+            print("status:", r["status"], "| stock:", r["in_stock"], "| price:", r["price"],
+                  "| amazon:", r["sold_by_amazon"], "| seller:", r["seller"] or "?")
+            print("availability:", r["availability"] or "(empty)")
+            print("ids found:", ", ".join(i for i in ids
+                  if re.search(r'id=["\']%s["\']' % re.escape(i), page)) or "(none)")
+            mm = re.search(r'name=["\']merchantID["\'][^>]*value=["\']([A-Z0-9]+)', page)
+            print("merchantID:", mm.group(1) if mm else "?")
+            low = page.lower()
+            for kw in ("currently unavailable", "temporarily out of stock", "in stock",
+                       "see all buying options", "add to cart", "sold by"):
+                print(f"  '{kw}': {low.count(kw)}")
+            prices = list(dict.fromkeys(re.findall(r"\$[0-9]{2,4}(?:,[0-9]{3})*\.[0-9]{2}", page)))[:6]
+            print("prices seen:", ", ".join(prices) or "(none)")
         return
     if "--once" in args:
         for asin in CFG["asins"]:
