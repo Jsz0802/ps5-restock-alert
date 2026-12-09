@@ -30,7 +30,8 @@ script (see .env.example) or from environment variables:
 Usage:
   python3 ps5_alert.py                 run forever
   python3 ps5_alert.py --once          one check, print what it saw, exit
-  python3 ps5_alert.py --test-alert    send a test alert to your phone
+  python3 ps5_alert.py --test-alert    send a one-time test alert to your phone
+                                       (add --emergency to test the repeating alert)
   python3 ps5_alert.py --parse FILE    parse a saved HTML page (debugging)
   python3 ps5_alert.py --dump          save the fetched page and print what it found
 """
@@ -437,8 +438,11 @@ def run():
 def main():
     args = sys.argv[1:]
     if "--test-alert" in args:
-        ok = send_alert("测试：PS5 Pro 补货提醒", "这是一条测试提醒。手机响了就说明设置好了。",
-                        url=product_url(CFG["asins"][0]), urgent=True)
+        emergency = "--emergency" in args
+        msg = ("紧急提醒测试：会每 30 秒重复，点 Acknowledge 停止。" if emergency
+               else "这是一条测试提醒，只响一次。手机响了就说明设置好了。")
+        ok = send_alert("测试：PS5 Pro 补货提醒", msg,
+                        url=product_url(CFG["asins"][0]), urgent=emergency)
         sys.exit(0 if ok else 1)
     if "--parse" in args:
         path = args[args.index("--parse") + 1]

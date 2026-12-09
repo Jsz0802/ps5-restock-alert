@@ -9,7 +9,7 @@ git clone https://github.com/Jsz0802/ps5-restock-alert.git
 cd ps5-restock-alert
 sudo bash setup.sh            # 装 Python、依赖、.env、systemd 服务（root 登录就直接 bash setup.sh）
 nano .env                     # 填 PUSHOVER_USER 和 PUSHOVER_TOKEN
-.venv/bin/python ps5_alert.py --test-alert   # 手机应该响
+.venv/bin/python ps5_alert.py --test-alert   # 手机应该响一次（加 --emergency 测试重复响铃，点 Acknowledge 停）
 .venv/bin/python ps5_alert.py --once         # 查一次页面，看库存/价格/卖家对不对
 sudo systemctl restart ps5-alert             # 开始常驻运行
 ```
