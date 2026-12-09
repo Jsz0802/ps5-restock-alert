@@ -411,6 +411,14 @@ def psd_is_queue(page, final_url):
     return any(w in title for w in ("queue", "waiting room", "you are now in line"))
 
 
+def _psd_matches(pr, wanted):
+    c = str(pr.get("code") or "")
+    base = str(pr.get("baseProduct") or "")
+    if base.endswith("Base"):
+        base = base[:-4]
+    return c in wanted or base in wanted
+
+
 def psd_parse_api(code, text, wanted=None):
     """Return (status, [items]). Each item: code, name, stock_status, in_stock, level, price."""
     if code in (403, 429) or code >= 500:
@@ -425,11 +433,11 @@ def psd_parse_api(code, text, wanted=None):
     prods = data.get("products") or []
     if not prods:
         return "no_product", []
-    if wanted and not any(str(pr.get("code") or "") in wanted for pr in prods):
+    if wanted and not any(_psd_matches(pr, wanted) for pr in prods):
         return "no_product", []
     items = []
     for pr in prods:
-        if wanted and str(pr.get("code") or "") not in wanted:
+        if wanted and not _psd_matches(pr, wanted):
             continue  # the API can return other products (accessories); ignore them
         st = str(((pr.get("stock") or {}).get("stockLevelStatus")) or "")
         stl = st.lower()
@@ -448,14 +456,19 @@ def psd_parse_api(code, text, wanted=None):
     return "ok", items
 
 
-def psd_check(codes):
-    url = PSD_API.format(codes=",".join(codes))
+def psd_check(codes, page_codes=()):
+    """Ask the stock API. It answered reliably when sent the same list of codes the
+    product page uses, so send those too, then keep only the watched codes.
+    Returns (status, items, start_of_reply)."""
+    query = list(dict.fromkeys(list(codes) + list(page_codes)))
+    url = PSD_API.format(codes=",".join(query))
     code, text, _ = fetch_ex(url, extra_headers={
         "Accept": "application/json, text/plain, */*",
         "Origin": "https://direct.playstation.com",
         "Referer": CFG["psd_page"],
     })
-    return psd_parse_api(code, text, wanted=set(codes))
+    status, items = psd_parse_api(code, text, wanted=set(codes))
+    return status, items, " ".join((text or "")[:200].split())
 
 
 def psd_check_page():
@@ -541,6 +554,8 @@ def psd_step(psd):
         psd["page_next"] = now + CFG["psd_page_interval"]
         try:
             code, codes, queue, _ = psd_check_page()
+            if codes:
+                psd["page_codes"] = codes
             if codes and not CFG["psd_codes"] and codes[:1] != psd["codes"]:
                 psd["codes"] = codes[:1]
                 log(f"PSD product code from page: {codes[0]}")
@@ -559,11 +574,11 @@ def psd_step(psd):
         psd["codes"] = list(PSD_FALLBACK_CODES)
         log(f"PSD: no product code found on page, trying {PSD_FALLBACK_CODES[0]}")
     try:
-        status, items = psd_check(psd["codes"])
+        status, items, head = psd_check(psd["codes"], psd["page_codes"])
     except Exception as e:
-        status, items = f"error ({e})", []
+        status, items, head = f"error ({e})", [], ""
     if status != "ok":
-        hint = " (product code may be wrong; set PSD_PRODUCT_CODES)" if status == "no_product" else ""
+        hint = f" (reply starts: {head[:120]})" if status in ("no_product", "bad_json", "blocked") else ""
         log(f"PSD {status}{hint} | backing off | alert=no", "CHECK")
         psd["next"] = now + random.uniform(CFG["psd_backoff"], CFG["psd_backoff"] * 1.5)
         psd["blocked_since"] = psd["blocked_since"] or now
@@ -604,7 +619,7 @@ def run():
     blocked_since = None
     blocked_warned = False
     rb_next, rb_alerted = 0.0, False
-    psd = {"next": 0.0, "page_next": 0.0, "codes": list(CFG["psd_codes"]), "in": False,
+    psd = {"next": 0.0, "page_next": 0.0, "codes": list(CFG["psd_codes"]), "page_codes": [], "in": False,
            "last_alert": 0.0, "queue": False, "blocked_since": None, "warned": False}
     if CFG["psd"]:
         log(f"also watching PlayStation Direct every {CFG['psd_interval']:.0f}s")
@@ -713,7 +728,7 @@ def main():
         mt = re.search(r"(?is)<title>(.*?)</title>", page)
         print("title:", strip_tags(mt.group(1))[:100] if mt else "?")
         use = CFG["psd_codes"] or codes[:1] or PSD_FALLBACK_CODES
-        url = PSD_API.format(codes=",".join(use))
+        url = PSD_API.format(codes=",".join(dict.fromkeys(use + codes)))
         acode, atext, _ = fetch_ex(url, extra_headers={
             "Accept": "application/json, text/plain, */*",
             "Origin": "https://direct.playstation.com", "Referer": CFG["psd_page"]})
@@ -762,9 +777,11 @@ def main():
             try:
                 pcode, codes, queue, _ = psd_check_page()
                 print(f"PSD page http={pcode} codes={codes or '(none)'} waiting_room={queue}")
-                codes = CFG["psd_codes"] or codes[:1] or PSD_FALLBACK_CODES
-                status, items = psd_check(codes)
+                watch = CFG["psd_codes"] or codes[:1] or PSD_FALLBACK_CODES
+                status, items, head = psd_check(watch, codes)
                 print(f"PSD api status={status}")
+                if status != "ok":
+                    print("PSD reply starts:", head)
                 for it in items:
                     print(psd_describe(it), "-> level", it["level"])
             except Exception as e:
