@@ -257,10 +257,7 @@ def parse_amazon(page, http_code=200):
             if p:
                 r["price"] = p
                 break
-    if r["price"] is None:
-        mj = re.search(r'"priceAmount"\s*:\s*([0-9]+(?:\.[0-9]+)?)', page)
-        if mj:
-            r["price"] = float(mj.group(1))
+    # No page-wide fallback: other products on the page carry their own prices.
     return r
 
 
