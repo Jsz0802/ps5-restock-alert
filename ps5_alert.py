@@ -24,6 +24,11 @@ script (see .env.example) or from environment variables:
   NTFY_SERVER           default https://ntfy.sh
   NTFY_TOKEN            optional access token
 
+  PSD_ENABLE            1 = also watch PlayStation Direct (default 1)
+  PSD_PAGE_URL          PS Direct product page (default: US PS5 Pro page)
+  PSD_PRODUCT_CODES     PS Direct product code(s); found on the page if empty
+  PSD_INTERVAL          seconds between PS Direct stock checks (default 20)
+
   WATCH_RESTOCKBUDDY    1 = also check Restock Buddy's PS5 Pro page every
                         RB_INTERVAL seconds (default 60) as a second signal
 
@@ -34,6 +39,7 @@ Usage:
                                        (add --emergency to test the repeating alert)
   python3 ps5_alert.py --parse FILE    parse a saved HTML page (debugging)
   python3 ps5_alert.py --dump          save the fetched page and print what it found
+  python3 ps5_alert.py --dump psd      same for PlayStation Direct (page + stock API)
   python3 ps5_alert.py --log 10        show the last 10 checks and alerts (add --all for every line)
 """
 
@@ -111,6 +117,12 @@ CFG = {
     "ntfy_token": env("NTFY_TOKEN", ""),
     "watch_rb": env("WATCH_RESTOCKBUDDY", "0") == "1",
     "rb_interval": float(env("RB_INTERVAL", "60")),
+    "psd": env("PSD_ENABLE", "1") == "1",
+    "psd_page": env("PSD_PAGE_URL", "https://direct.playstation.com/en-us/buy-consoles/playstation5-pro-console"),
+    "psd_codes": [c.strip() for c in env("PSD_PRODUCT_CODES", "").split(",") if c.strip()],
+    "psd_interval": float(env("PSD_INTERVAL", "20")),
+    "psd_page_interval": float(env("PSD_PAGE_INTERVAL", "120")),
+    "psd_backoff": float(env("PSD_BACKOFF", "120")),
     "log_tz": env("LOG_TIMEZONE", "America/Chicago"),
     "log_file": env("LOG_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                              "logs", "checks.log")),
@@ -172,30 +184,42 @@ _opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_jar))
 _ua = random.choice(USER_AGENTS)
 
 
-def fetch(url, timeout=20):
-    """Return (status_code, text). Raises on network errors."""
-    req = urllib.request.Request(url, headers={
+def fetch_ex(url, timeout=20, extra_headers=None):
+    """Return (status_code, text, final_url). Raises on network errors."""
+    headers = {
         "User-Agent": _ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate",
         "Cache-Control": "no-cache",
         "Upgrade-Insecure-Requests": "1",
-    })
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    final = url
     try:
         resp = _opener.open(req, timeout=timeout)
         code = resp.status
         raw = resp.read()
         enc = resp.headers.get("Content-Encoding", "")
+        final = resp.geturl() or url
     except urllib.error.HTTPError as e:
         code = e.code
         raw = e.read() or b""
         enc = e.headers.get("Content-Encoding", "") if e.headers else ""
+        final = e.geturl() or url
     if "gzip" in enc:
         raw = gzip.decompress(raw)
     elif "deflate" in enc:
         raw = zlib.decompress(raw)
-    return code, raw.decode("utf-8", errors="replace")
+    return code, raw.decode("utf-8", errors="replace"), final
+
+
+def fetch(url, timeout=20):
+    """Return (status_code, text). Raises on network errors."""
+    code, text, _ = fetch_ex(url, timeout)
+    return code, text
 
 
 # ---------------------------------------------------------------- parsing
@@ -348,6 +372,94 @@ def parse_restockbuddy(page):
     return found or ["(unknown store)"]
 
 
+# ---------------------------------------------------------------- PlayStation Direct
+#
+# The PS Direct product page ships every button state in its HTML ("Add to Cart",
+# "Currently Unavailable", ...) and JavaScript picks one from this stock API, so the
+# script reads the API, the same one the page itself calls. When demand is high,
+# PS Direct sends visitors to a waiting room (queue-it); seeing that is a signal too.
+
+PSD_API = ("https://api.direct.playstation.com/commercewebservices/ps-direct-us/"
+           "products/productList?fields=BASIC&productCodes={codes}")
+PSD_FALLBACK_CODES = ["1000046529"]  # Sony's PS5 Pro model number; used only if none found on the page
+
+
+def psd_find_codes(page):
+    """Product codes mentioned in the PS Direct page (most likely first)."""
+    found = []
+    for pat in (r'data-product-code\s*=\s*["\'](\d{6,10})["\']',
+                r'"productCode"\s*:\s*"(\d{6,10})"',
+                r'data-sku\s*=\s*["\'](\d{6,10})["\']',
+                r'"sku"\s*:\s*"(\d{6,10})"'):
+        found += re.findall(pat, page)
+    if not found:
+        nums = re.findall(r"\b(1000\d{6})\b", page)
+        found = sorted(set(nums), key=lambda n: -nums.count(n))[:3]
+    return list(dict.fromkeys(found))
+
+
+def psd_is_queue(page, final_url):
+    low = (page or "").lower()
+    fu = (final_url or "").lower()
+    return ("queue-it" in fu or "queue.playstation" in fu or "queue-it.net" in low
+            or "you are now in line" in low or "waiting room" in low and "queue" in low)
+
+
+def psd_parse_api(code, text):
+    """Return (status, [items]). Each item: code, name, stock_status, in_stock, level, price."""
+    if code in (403, 429) or code >= 500:
+        return f"http_{code}", []
+    t = (text or "").strip()
+    if not t.startswith("{"):
+        return "blocked", []
+    try:
+        data = json.loads(t)
+    except ValueError:
+        return "bad_json", []
+    prods = data.get("products") or []
+    if not prods:
+        return "no_product", []
+    items = []
+    for pr in prods:
+        st = str(((pr.get("stock") or {}).get("stockLevelStatus")) or "")
+        stl = st.lower()
+        maxq = pr.get("maxOrderQuantity")
+        price = (pr.get("price") or {}).get("value")
+        if stl in ("instock", "lowstock"):
+            level = 2 if (maxq is None or maxq > 0) else 1
+        elif stl in ("outofstock", ""):
+            level = 0
+        else:
+            level = 1  # unknown status that isn't "out of stock": worth a look
+        items.append({"code": str(pr.get("code") or ""), "name": str(pr.get("name") or "")[:60],
+                      "stock_status": st or "?", "in_stock": level > 0, "level": level,
+                      "price": float(price) if isinstance(price, (int, float)) else None,
+                      "maxq": maxq})
+    return "ok", items
+
+
+def psd_check(codes):
+    url = PSD_API.format(codes=",".join(codes))
+    code, text, _ = fetch_ex(url, extra_headers={
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://direct.playstation.com",
+        "Referer": CFG["psd_page"],
+    })
+    return psd_parse_api(code, text)
+
+
+def psd_check_page():
+    """Fetch the product page: returns (http_code, codes_found, in_queue)."""
+    code, page, final = fetch_ex(CFG["psd_page"])
+    return code, psd_find_codes(page), psd_is_queue(page, final), page
+
+
+def psd_describe(it):
+    p = f"${it['price']:.2f}" if it["price"] else "price ?"
+    stock = "IN STOCK" if it["in_stock"] else "out of stock"
+    return f"PSD {it['code']} ok | {stock} | {p} | stockLevelStatus={it['stock_status']}"
+
+
 # ---------------------------------------------------------------- alerts
 
 def send_alert(title, message, url=None, urgent=True):
@@ -412,6 +524,67 @@ def describe(asin, r):
     return f"{asin} {r['status']} | {stock} | {p} | {s}{av}"
 
 
+def psd_step(psd):
+    now = time.time()
+    # page: find product codes, notice the waiting room
+    if now >= psd["page_next"]:
+        psd["page_next"] = now + CFG["psd_page_interval"]
+        try:
+            code, codes, queue, _ = psd_check_page()
+            if codes and not CFG["psd_codes"] and codes != psd["codes"]:
+                psd["codes"] = codes
+                log(f"PSD product codes from page: {', '.join(codes)}")
+            if queue and not psd["queue"]:
+                ok = send_alert("PS Direct 开始排队了", "PlayStation Direct 出现排队页面，"
+                                "通常是要补货。马上打开看看。", url=CFG["psd_page"], urgent=True)
+                log(f"PSD page | WAITING ROOM | alert={'emergency' if ok else 'FAILED'}", "CHECK")
+            elif code != 200 and not queue:
+                log(f"PSD page http_{code} | alert=no", "CHECK")
+            psd["queue"] = queue
+        except Exception as e:
+            log(f"PSD page error | {e} | alert=no", "CHECK")
+    if now < psd["next"]:
+        return
+    if not psd["codes"]:
+        psd["codes"] = list(PSD_FALLBACK_CODES)
+        log(f"PSD: no product code found on page, trying {PSD_FALLBACK_CODES[0]}")
+    try:
+        status, items = psd_check(psd["codes"])
+    except Exception as e:
+        status, items = f"error ({e})", []
+    if status != "ok":
+        hint = " (product code may be wrong; set PSD_PRODUCT_CODES)" if status == "no_product" else ""
+        log(f"PSD {status}{hint} | backing off | alert=no", "CHECK")
+        psd["next"] = now + random.uniform(CFG["psd_backoff"], CFG["psd_backoff"] * 1.5)
+        psd["blocked_since"] = psd["blocked_since"] or now
+        if not psd["warned"] and now - psd["blocked_since"] > CFG["blocked_warn"]:
+            send_alert("PS Direct 检查被拦了", f"已经连续 {int((now - psd['blocked_since']) / 60)} 分钟"
+                       "读不到 PlayStation Direct 的库存，暂时收不到它的提醒。", urgent=False)
+            psd["warned"] = True
+        return
+    psd["blocked_since"], psd["warned"] = None, False
+    psd["next"] = now + random.uniform(CFG["psd_interval"] * 0.8, CFG["psd_interval"] * 1.3)
+    best = max(items, key=lambda it: it["level"])
+    sent = "no"
+    if best["level"]:
+        if not psd["in"] or now - psd["last_alert"] > CFG["cooldown"]:
+            p = f"${best['price']:.2f}" if best["price"] else "价格没读到"
+            if best["level"] == 2:
+                title, msg = "PS5 Pro 有货了！PlayStation Direct", f"{p}，马上去 PS Direct 下单（需要登录 PSN）。"
+            else:
+                title, msg = "PS Direct 可能有货", f"{p}，状态 {best['stock_status']}，自己打开确认一下。"
+            ok = send_alert(title, msg, url=CFG["psd_page"], urgent=(best["level"] == 2))
+            sent = ("emergency" if best["level"] == 2 else "normal") if ok else "FAILED"
+            psd["last_alert"] = now
+        else:
+            sent = "no (already alerted)"
+        psd["in"] = True
+    else:
+        psd["in"] = False
+    for it in items:
+        log(psd_describe(it) + (f" | alert={sent}" if it is best else ""), "CHECK")
+
+
 def run():
     if not (CFG["po_token"] and CFG["po_user"]) and not CFG["ntfy_topic"]:
         log("WARNING: no Pushover or ntfy settings, alerts will only go to the log")
@@ -421,6 +594,10 @@ def run():
     blocked_since = None
     blocked_warned = False
     rb_next, rb_alerted = 0.0, False
+    psd = {"next": 0.0, "page_next": 0.0, "codes": list(CFG["psd_codes"]), "in": False,
+           "last_alert": 0.0, "queue": False, "blocked_since": None, "warned": False}
+    if CFG["psd"]:
+        log(f"also watching PlayStation Direct every {CFG['psd_interval']:.0f}s")
 
     while True:
         blocked = False
@@ -460,6 +637,9 @@ def run():
                     reason = (reason + "; " if reason else "") + "gone again"
                 st["in"] = False
             log(describe(asin, r) + (f" | {reason}" if reason else "") + f" | alert={sent}", "CHECK")
+
+        if CFG["psd"]:
+            psd_step(psd)
 
         if CFG["watch_rb"] and time.time() >= rb_next:
             rb_next = time.time() + CFG["rb_interval"]
@@ -512,6 +692,31 @@ def main():
             r = parse_amazon(f.read())
         print(json.dumps(r, ensure_ascii=False, indent=2), "->", decide(r))
         return
+    if "--dump" in args and "psd" in args:
+        pcode, page, final = fetch_ex(CFG["psd_page"])
+        with open("dump_psd_page.html", "w", encoding="utf-8") as f:
+            f.write(page)
+        codes = psd_find_codes(page)
+        print(f"== PS Direct page  http={pcode}  bytes={len(page)}  final_url={final}")
+        print("waiting room:", psd_is_queue(page, final))
+        print("codes found on page:", codes or "(none)")
+        mt = re.search(r"(?is)<title>(.*?)</title>", page)
+        print("title:", strip_tags(mt.group(1))[:100] if mt else "?")
+        use = CFG["psd_codes"] or codes or PSD_FALLBACK_CODES
+        url = PSD_API.format(codes=",".join(use))
+        acode, atext, _ = fetch_ex(url, extra_headers={
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://direct.playstation.com", "Referer": CFG["psd_page"]})
+        with open("dump_psd_api.txt", "w", encoding="utf-8") as f:
+            f.write(atext)
+        print(f"== PS Direct stock API  codes={','.join(use)}  http={acode}  bytes={len(atext)}")
+        print("start of reply:", " ".join(atext[:300].split()))
+        status, items = psd_parse_api(acode, atext)
+        print("parsed:", status)
+        for it in items:
+            print(" ", psd_describe(it), "| name:", it["name"], "| maxOrderQuantity:", it["maxq"])
+        print("saved: dump_psd_page.html, dump_psd_api.txt")
+        return
     if "--dump" in args:
         for asin in CFG["asins"]:
             code, page = fetch(product_url(asin))
@@ -543,6 +748,17 @@ def main():
         for asin in CFG["asins"]:
             r = check_once(asin)
             print(describe(asin, r), "->", decide(r))
+        if CFG["psd"]:
+            try:
+                pcode, codes, queue, _ = psd_check_page()
+                print(f"PSD page http={pcode} codes={codes or '(none)'} waiting_room={queue}")
+                codes = CFG["psd_codes"] or codes or PSD_FALLBACK_CODES
+                status, items = psd_check(codes)
+                print(f"PSD api status={status}")
+                for it in items:
+                    print(psd_describe(it), "-> level", it["level"])
+            except Exception as e:
+                print(f"PSD error: {e}")
         return
     try:
         run()

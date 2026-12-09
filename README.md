@@ -1,5 +1,7 @@
 # PS5 Pro 补货提醒（只提醒，不登录、不下单）
 
+同时盯 **Amazon 自营** 和 **PlayStation Direct**。
+
 每 8 到 15 秒（随机）不登录地打开一次 Amazon 商品页。**有货 + Amazon.com 自营 + 价格不超过上限** 时，用 Pushover 紧急提醒推到手机：一直响，每 30 秒重复一次，你点确认才停（最多 15 分钟）。
 
 ## 安装（Ubuntu / Debian VPS）
@@ -36,6 +38,13 @@ sudo systemctl disable --now ps5-alert   # 停掉并不再开机自启
 更新代码：`git pull && sudo systemctl restart ps5-alert`
 
 日志文件在 `logs/checks.log`（每个 2 MB，自动轮换，保留 5 个旧的）。
+
+## PlayStation Direct
+- 每 20 秒左右查一次 PS Direct 的库存接口（就是商品页自己用来显示“有货/没货”的那个），有货时发紧急提醒。
+- PS Direct 开排队页（waiting room）通常意味着要补货，也会发紧急提醒。
+- 商品编号自动从页面里找；找不到时先试 1000046529（Sony 的 PS5 Pro 型号）。`--dump psd` 能看到它找到的编号和接口返回的原文。
+- PS Direct 下单需要登录 PSN，脚本不会登录，提醒后你自己去买。
+- PS Direct 防机器人比 Amazon 更严，VPS 上可能读不到；读不到时日志会写 `PSD blocked` 或 `PSD http_403`，连续 20 分钟读不到会发一条普通提醒。不想要可以在 .env 里设 `PSD_ENABLE=0`。
 
 ## 要知道的
 - **VPS 更容易被 Amazon 拦：** 机房 IP 比家里网络更常碰到验证码。遇到时自动退到 45 到 90 秒再试；连续 20 分钟看不到页面会发一条普通提醒。这时可以把仓库 clone 到家里的 Mac 上，直接跑 `python3 ps5_alert.py`。

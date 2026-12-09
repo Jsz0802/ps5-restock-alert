@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 dump_*.html
 logs/
+dump_*.txt
