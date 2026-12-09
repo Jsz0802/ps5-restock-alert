@@ -42,7 +42,8 @@ sudo systemctl disable --now ps5-alert   # 停掉并不再开机自启
 ## PlayStation Direct
 - 每 20 秒左右查一次 PS Direct 的库存接口（就是商品页自己用来显示“有货/没货”的那个），有货时发紧急提醒。
 - PS Direct 开排队页（waiting room）通常意味着要补货，也会发紧急提醒。
-- 商品编号自动从页面里找；找不到时先试 1000046529（Sony 的 PS5 Pro 型号）。`--dump psd` 能看到它找到的编号和接口返回的原文。
+- 只看 PS5 Pro 2TB（PS Direct 编号 1000050805）。接口也会返回同页的配件，脚本会忽略它们。`--dump psd` 能看到接口返回的原文。
+- 排队提醒只在真的被转到排队页时才发（看最终网址和页面标题），普通商品页里的排队脚本不算。
 - PS Direct 下单需要登录 PSN，脚本不会登录，提醒后你自己去买。
 - PS Direct 防机器人比 Amazon 更严，VPS 上可能读不到；读不到时日志会写 `PSD blocked` 或 `PSD http_403`，连续 20 分钟读不到会发一条普通提醒。不想要可以在 .env 里设 `PSD_ENABLE=0`。
 

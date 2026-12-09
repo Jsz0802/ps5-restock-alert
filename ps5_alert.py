@@ -26,7 +26,7 @@ script (see .env.example) or from environment variables:
 
   PSD_ENABLE            1 = also watch PlayStation Direct (default 1)
   PSD_PAGE_URL          PS Direct product page (default: US PS5 Pro page)
-  PSD_PRODUCT_CODES     PS Direct product code(s); found on the page if empty
+  PSD_PRODUCT_CODES     PS Direct product code(s) (default 1000050805, US PS5 Pro 2TB)
   PSD_INTERVAL          seconds between PS Direct stock checks (default 20)
 
   WATCH_RESTOCKBUDDY    1 = also check Restock Buddy's PS5 Pro page every
@@ -119,7 +119,7 @@ CFG = {
     "rb_interval": float(env("RB_INTERVAL", "60")),
     "psd": env("PSD_ENABLE", "1") == "1",
     "psd_page": env("PSD_PAGE_URL", "https://direct.playstation.com/en-us/buy-consoles/playstation5-pro-console"),
-    "psd_codes": [c.strip() for c in env("PSD_PRODUCT_CODES", "").split(",") if c.strip()],
+    "psd_codes": [c.strip() for c in env("PSD_PRODUCT_CODES", "1000050805").split(",") if c.strip()],
     "psd_interval": float(env("PSD_INTERVAL", "20")),
     "psd_page_interval": float(env("PSD_PAGE_INTERVAL", "120")),
     "psd_backoff": float(env("PSD_BACKOFF", "120")),
@@ -381,7 +381,7 @@ def parse_restockbuddy(page):
 
 PSD_API = ("https://api.direct.playstation.com/commercewebservices/ps-direct-us/"
            "products/productList?fields=BASIC&productCodes={codes}")
-PSD_FALLBACK_CODES = ["1000046529"]  # Sony's PS5 Pro model number; used only if none found on the page
+PSD_FALLBACK_CODES = ["1000050805"]  # US PS5 Pro 2TB on PS Direct (read from its stock API, Dec 2026)
 
 
 def psd_find_codes(page):
@@ -399,13 +399,19 @@ def psd_find_codes(page):
 
 
 def psd_is_queue(page, final_url):
-    low = (page or "").lower()
-    fu = (final_url or "").lower()
-    return ("queue-it" in fu or "queue.playstation" in fu or "queue-it.net" in low
-            or "you are now in line" in low or "waiting room" in low and "queue" in low)
+    """True only when we were sent to the waiting room itself.
+
+    The normal product page carries queue-it scripts and "queue" words in its code,
+    so only the address we ended up at and the page title count."""
+    host = urllib.parse.urlparse(final_url or "").netloc.lower()
+    if "queue" in host:
+        return True
+    mt = re.search(r"(?is)<title>(.*?)</title>", page or "")
+    title = strip_tags(mt.group(1)).lower() if mt else ""
+    return any(w in title for w in ("queue", "waiting room", "you are now in line"))
 
 
-def psd_parse_api(code, text):
+def psd_parse_api(code, text, wanted=None):
     """Return (status, [items]). Each item: code, name, stock_status, in_stock, level, price."""
     if code in (403, 429) or code >= 500:
         return f"http_{code}", []
@@ -419,8 +425,12 @@ def psd_parse_api(code, text):
     prods = data.get("products") or []
     if not prods:
         return "no_product", []
+    if wanted and not any(str(pr.get("code") or "") in wanted for pr in prods):
+        return "no_product", []
     items = []
     for pr in prods:
+        if wanted and str(pr.get("code") or "") not in wanted:
+            continue  # the API can return other products (accessories); ignore them
         st = str(((pr.get("stock") or {}).get("stockLevelStatus")) or "")
         stl = st.lower()
         maxq = pr.get("maxOrderQuantity")
@@ -445,7 +455,7 @@ def psd_check(codes):
         "Origin": "https://direct.playstation.com",
         "Referer": CFG["psd_page"],
     })
-    return psd_parse_api(code, text)
+    return psd_parse_api(code, text, wanted=set(codes))
 
 
 def psd_check_page():
@@ -531,9 +541,9 @@ def psd_step(psd):
         psd["page_next"] = now + CFG["psd_page_interval"]
         try:
             code, codes, queue, _ = psd_check_page()
-            if codes and not CFG["psd_codes"] and codes != psd["codes"]:
-                psd["codes"] = codes
-                log(f"PSD product codes from page: {', '.join(codes)}")
+            if codes and not CFG["psd_codes"] and codes[:1] != psd["codes"]:
+                psd["codes"] = codes[:1]
+                log(f"PSD product code from page: {codes[0]}")
             if queue and not psd["queue"]:
                 ok = send_alert("PS Direct 开始排队了", "PlayStation Direct 出现排队页面，"
                                 "通常是要补货。马上打开看看。", url=CFG["psd_page"], urgent=True)
@@ -702,7 +712,7 @@ def main():
         print("codes found on page:", codes or "(none)")
         mt = re.search(r"(?is)<title>(.*?)</title>", page)
         print("title:", strip_tags(mt.group(1))[:100] if mt else "?")
-        use = CFG["psd_codes"] or codes or PSD_FALLBACK_CODES
+        use = CFG["psd_codes"] or codes[:1] or PSD_FALLBACK_CODES
         url = PSD_API.format(codes=",".join(use))
         acode, atext, _ = fetch_ex(url, extra_headers={
             "Accept": "application/json, text/plain, */*",
@@ -711,7 +721,7 @@ def main():
             f.write(atext)
         print(f"== PS Direct stock API  codes={','.join(use)}  http={acode}  bytes={len(atext)}")
         print("start of reply:", " ".join(atext[:300].split()))
-        status, items = psd_parse_api(acode, atext)
+        status, items = psd_parse_api(acode, atext, wanted=set(use))
         print("parsed:", status)
         for it in items:
             print(" ", psd_describe(it), "| name:", it["name"], "| maxOrderQuantity:", it["maxq"])
@@ -752,7 +762,7 @@ def main():
             try:
                 pcode, codes, queue, _ = psd_check_page()
                 print(f"PSD page http={pcode} codes={codes or '(none)'} waiting_room={queue}")
-                codes = CFG["psd_codes"] or codes or PSD_FALLBACK_CODES
+                codes = CFG["psd_codes"] or codes[:1] or PSD_FALLBACK_CODES
                 status, items = psd_check(codes)
                 print(f"PSD api status={status}")
                 for it in items:
