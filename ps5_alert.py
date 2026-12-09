@@ -34,12 +34,15 @@ Usage:
                                        (add --emergency to test the repeating alert)
   python3 ps5_alert.py --parse FILE    parse a saved HTML page (debugging)
   python3 ps5_alert.py --dump          save the fetched page and print what it found
+  python3 ps5_alert.py --log 10        show the last 10 checks and alerts (add --all for every line)
 """
 
 import gzip
 import html as htmlmod
 import http.cookiejar
 import json
+import logging
+import logging.handlers
 import os
 import random
 import re
@@ -50,6 +53,10 @@ import urllib.parse
 import urllib.request
 import zlib
 from datetime import datetime
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9
+    ZoneInfo = None
 
 AMAZON_MERCHANT_ID = "ATVPDKIKX0DER"  # Amazon.com's own seller id
 RB_URL = "https://restockbuddy.app/p/playstation-5-pro-console"
@@ -104,11 +111,58 @@ CFG = {
     "ntfy_token": env("NTFY_TOKEN", ""),
     "watch_rb": env("WATCH_RESTOCKBUDDY", "0") == "1",
     "rb_interval": float(env("RB_INTERVAL", "60")),
+    "log_tz": env("LOG_TIMEZONE", "America/Chicago"),
+    "log_file": env("LOG_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                             "logs", "checks.log")),
 }
 
 
-def log(msg):
-    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
+try:
+    _TZ = ZoneInfo(CFG["log_tz"]) if ZoneInfo else None
+except Exception:
+    _TZ = None
+_file_log = None
+
+
+def _get_file_log():
+    """Rotating file log: logs/checks.log, 2 MB per file, 5 old files kept."""
+    global _file_log
+    if _file_log is None:
+        _file_log = logging.getLogger("ps5file")
+        _file_log.setLevel(logging.INFO)
+        _file_log.propagate = False
+        try:
+            os.makedirs(os.path.dirname(CFG["log_file"]), exist_ok=True)
+            h = logging.handlers.RotatingFileHandler(CFG["log_file"], maxBytes=2_000_000,
+                                                     backupCount=5, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(message)s"))
+            _file_log.addHandler(h)
+        except Exception as e:
+            print(f"(log file disabled: {e})", flush=True)
+    return _file_log
+
+
+def log(msg, kind="INFO"):
+    now = datetime.now(_TZ) if _TZ else datetime.now()
+    line = f"{now.strftime('%Y-%m-%d %H:%M:%S')} {kind:5} {msg}"
+    print(line, flush=True)
+    _get_file_log().info(line)
+
+
+def show_log(n, everything=False):
+    path = CFG["log_file"]
+    lines = []
+    for p in (path + ".1", path):
+        if os.path.exists(p):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                lines.extend(f.read().splitlines())
+    if not everything:
+        lines = [l for l in lines if " CHECK " in l or " ALERT " in l]
+    if not lines:
+        print(f"no log yet ({path})")
+        return
+    for l in lines[-n:]:
+        print(l)
 
 
 # ---------------------------------------------------------------- fetching
@@ -314,7 +368,7 @@ def send_alert(title, message, url=None, urgent=True):
                                          data=urllib.parse.urlencode(data).encode())
             urllib.request.urlopen(req, timeout=15).read()
             sent = True
-            log("alert sent via Pushover")
+            log(f"sent via Pushover: {title}", "ALERT")
         except Exception as e:
             log(f"Pushover failed: {e}")
     if CFG["ntfy_topic"]:
@@ -331,11 +385,11 @@ def send_alert(title, message, url=None, urgent=True):
                                          headers=headers)
             urllib.request.urlopen(req, timeout=15).read()
             sent = True
-            log("alert sent via ntfy")
+            log(f"sent via ntfy: {title}", "ALERT")
         except Exception as e:
             log(f"ntfy failed: {e}")
     if not sent:
-        log(f"NO ALERT CHANNEL WORKED. {title}: {message}")
+        log(f"NO ALERT CHANNEL WORKED. {title}: {message}", "ALERT")
     return sent
 
 
@@ -353,7 +407,9 @@ def check_once(asin):
 def describe(asin, r):
     p = f"${r['price']:.2f}" if r["price"] else "price ?"
     s = {True: "Amazon.com", False: r["seller"] or "3rd party", None: "seller ?"}[r["sold_by_amazon"]]
-    return f"{asin} [{r['status']}] stock={r['in_stock']} {p} {s} | {r['availability']}"
+    stock = {True: "IN STOCK", False: "out of stock", None: "stock ?"}[r["in_stock"]]
+    av = f" | {r['availability'][:60]}" if r["availability"] else ""
+    return f"{asin} {r['status']} | {stock} | {p} | {s}{av}"
 
 
 def run():
@@ -372,17 +428,17 @@ def run():
             try:
                 r = check_once(asin)
             except Exception as e:
-                log(f"{asin} fetch error: {e}")
+                log(f"{asin} error | {e} | alert=no", "CHECK")
                 blocked = True
                 continue
             if r["status"] in ("captcha", "unknown_page") or r["status"].startswith("http_"):
-                log(f"{asin} {r['status']}, backing off")
+                log(f"{asin} {r['status']} | backing off | alert=no", "CHECK")
                 blocked = True
                 continue
             level, reason = decide(r)
-            log(describe(asin, r) + (f" -> {reason}" if reason else ""))
             st = state[asin]
             now = time.time()
+            sent = "no"
             if level:
                 fresh = not st["in"]
                 if fresh or now - st["last_alert"] > CFG["cooldown"]:
@@ -393,13 +449,17 @@ def run():
                     else:
                         title = "PS5 Pro 可能有货（自己确认卖家/价格）"
                         msg = f"{p}，{reason}。"
-                    send_alert(title, msg, url=product_url(asin), urgent=(level == 2))
+                    ok = send_alert(title, msg, url=product_url(asin), urgent=(level == 2))
+                    sent = ("emergency" if level == 2 else "normal") if ok else "FAILED"
                     st["last_alert"] = now
+                else:
+                    sent = "no (already alerted)"
                 st["in"] = True
             else:
                 if st["in"]:
-                    log(f"{asin} gone again")
+                    reason = (reason + "; " if reason else "") + "gone again"
                 st["in"] = False
+            log(describe(asin, r) + (f" | {reason}" if reason else "") + f" | alert={sent}", "CHECK")
 
         if CFG["watch_rb"] and time.time() >= rb_next:
             rb_next = time.time() + CFG["rb_interval"]
@@ -434,6 +494,11 @@ def run():
 
 def main():
     args = sys.argv[1:]
+    if "--log" in args:
+        i = args.index("--log")
+        n = int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 10
+        show_log(n, everything="--all" in args)
+        return
     if "--test-alert" in args:
         emergency = "--emergency" in args
         msg = ("紧急提醒测试：会每 30 秒重复，点 Acknowledge 停止。" if emergency

@@ -24,6 +24,8 @@ sudo systemctl restart ps5-alert             # 开始常驻运行
 ## 日常
 
 ```bash
+.venv/bin/python ps5_alert.py --log 10        # 最近 10 次检查：时间、是否被拦、有没有货、价格、卖家、有没有发提醒
+.venv/bin/python ps5_alert.py --log 50 --all  # 最近 50 行全部日志
 journalctl -u ps5-alert -f          # 实时日志
 sudo systemctl status ps5-alert     # 是否在跑
 sudo systemctl stop ps5-alert       # 停
@@ -32,6 +34,8 @@ sudo systemctl disable --now ps5-alert   # 停掉并不再开机自启
 ```
 
 更新代码：`git pull && sudo systemctl restart ps5-alert`
+
+日志文件在 `logs/checks.log`（每个 2 MB，自动轮换，保留 5 个旧的）。
 
 ## 要知道的
 - **VPS 更容易被 Amazon 拦：** 机房 IP 比家里网络更常碰到验证码。遇到时自动退到 45 到 90 秒再试；连续 20 分钟看不到页面会发一条普通提醒。这时可以把仓库 clone 到家里的 Mac 上，直接跑 `python3 ps5_alert.py`。
